@@ -1025,16 +1025,13 @@ jobs:
           import androidx.compose.foundation.layout.Column
           import androidx.compose.foundation.layout.Row
           import androidx.compose.foundation.layout.Spacer
-          import androidx.compose.foundation.layout.WindowInsets
           import androidx.compose.foundation.layout.fillMaxSize
           import androidx.compose.foundation.layout.fillMaxWidth
           import androidx.compose.foundation.layout.height
-          import androidx.compose.foundation.layout.navigationBars
+          import androidx.compose.foundation.layout.navigationBarsPadding
           import androidx.compose.foundation.layout.padding
-          import androidx.compose.foundation.layout.statusBars
+          import androidx.compose.foundation.layout.statusBarsPadding
           import androidx.compose.foundation.layout.width
-          import androidx.compose.foundation.layout.windowInsetsBottomHeight
-          import androidx.compose.foundation.layout.windowInsetsTopHeight
           import androidx.compose.foundation.shape.RoundedCornerShape
           import androidx.compose.material3.Text
           import androidx.compose.runtime.Composable
@@ -1381,15 +1378,14 @@ jobs:
                   val tgt = if (sel in segs.indices) sel else segIdx(curTenth * 100)
                   val restore = tgt >= 0 && segs[tgt].deleted
 
-                  Column(Modifier.fillMaxSize().background(BG)) {
-                      // Top spacer reserves the status-bar height and paints PANEL so the header is visible below the bar.
-                      Spacer(
-                          Modifier
-                              .fillMaxWidth()
-                              .windowInsetsTopHeight(WindowInsets.statusBars)
-                              .background(PANEL)
-                      )
-                      // Header row — sits right under the status bar spacer.
+                  Column(
+                      Modifier
+                          .fillMaxSize()
+                          .background(BG)
+                          .statusBarsPadding()
+                          .navigationBarsPadding()
+                  ) {
+                      // Header
                       Row(
                           Modifier
                               .fillMaxWidth()
@@ -1407,13 +1403,13 @@ jobs:
                           Spacer(Modifier.width(6.dp))
                           Pill("+", Modifier.width(48.dp), 24) { wave.zoom(1.5f) }
                       }
-                      // Waveform fills the middle edge-to-edge.
+                      // Waveform fills the middle
                       AndroidView(
                           factory = { wave },
                           modifier = Modifier.weight(1f).fillMaxWidth(),
                           update = { it.setModel(segs, sel) }
                       )
-                      // Time row.
+                      // Time row
                       Row(Modifier.fillMaxWidth().background(BG).padding(horizontal = 14.dp, vertical = 6.dp)) {
                           Text(
                               fmtMs(curTenth * 100) + " / " + fmtMs(dur),
@@ -1421,7 +1417,7 @@ jobs:
                           )
                           Text(if (saving) "Saving\u2026" else "Keep " + fmtMs(keep), color = DIM, fontSize = 14.sp)
                       }
-                      // Buttons row.
+                      // Buttons row
                       Row(
                           Modifier
                               .fillMaxWidth()
@@ -1436,13 +1432,6 @@ jobs:
                           TBtn("\u2715", if (restore) "Restore" else "Delete", Modifier.weight(1f)) { toggleDelete() }
                           TBtn("\u2B07", "Save", Modifier.weight(1f), enabled = !saving && dur > 0, hot = true) { save() }
                       }
-                      // Bottom spacer reserves the nav-bar height and paints PANEL so buttons sit above the nav bar.
-                      Spacer(
-                          Modifier
-                              .fillMaxWidth()
-                              .windowInsetsBottomHeight(WindowInsets.navigationBars)
-                              .background(PANEL)
-                      )
                   }
               }
           }
