@@ -164,10 +164,12 @@ jobs:
           <resources>
               <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
                   <item name="android:windowBackground">#FF121212</item>
-                  <item name="android:statusBarColor">#00000000</item>
-                  <item name="android:navigationBarColor">#00000000</item>
+                  <item name="android:statusBarColor">@android:color/transparent</item>
+                  <item name="android:navigationBarColor">@android:color/transparent</item>
                   <item name="android:windowLightStatusBar">false</item>
                   <item name="android:windowLightNavigationBar">false</item>
+                  <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+                  <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
               </style>
           </resources>
           KT_EOF
@@ -1031,7 +1033,8 @@ jobs:
           import androidx.compose.foundation.layout.padding
           import androidx.compose.foundation.layout.statusBars
           import androidx.compose.foundation.layout.width
-          import androidx.compose.foundation.layout.windowInsetsPadding
+          import androidx.compose.foundation.layout.windowInsetsBottomHeight
+          import androidx.compose.foundation.layout.windowInsetsTopHeight
           import androidx.compose.foundation.shape.RoundedCornerShape
           import androidx.compose.material3.Text
           import androidx.compose.runtime.Composable
@@ -1102,7 +1105,6 @@ jobs:
                       navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
                   )
                   setContent { Screen() }
-                  findViewById<android.view.View>(android.R.id.content).setBackgroundColor(0xFF121212.toInt())
                   handleIntent(intent)
               }
 
@@ -1378,12 +1380,19 @@ jobs:
                   val keep = remember(segs) { segs.filter { !it.deleted }.sumOf { it.end - it.start } }
                   val tgt = if (sel in segs.indices) sel else segIdx(curTenth * 100)
                   val restore = tgt >= 0 && segs[tgt].deleted
+
                   Column(Modifier.fillMaxSize().background(BG)) {
-                      // HEADER: sits BELOW the visible status bar
+                      // Top spacer reserves the status-bar height and paints PANEL so the header is visible below the bar.
+                      Spacer(
+                          Modifier
+                              .fillMaxWidth()
+                              .windowInsetsTopHeight(WindowInsets.statusBars)
+                              .background(PANEL)
+                      )
+                      // Header row — sits right under the status bar spacer.
                       Row(
                           Modifier
                               .fillMaxWidth()
-                              .windowInsetsPadding(WindowInsets.statusBars)
                               .background(PANEL)
                               .padding(horizontal = 14.dp, vertical = 8.dp),
                           verticalAlignment = Alignment.CenterVertically
@@ -1398,12 +1407,13 @@ jobs:
                           Spacer(Modifier.width(6.dp))
                           Pill("+", Modifier.width(48.dp), 24) { wave.zoom(1.5f) }
                       }
-                      // Waveform fills the middle edge-to-edge
+                      // Waveform fills the middle edge-to-edge.
                       AndroidView(
                           factory = { wave },
                           modifier = Modifier.weight(1f).fillMaxWidth(),
                           update = { it.setModel(segs, sel) }
                       )
+                      // Time row.
                       Row(Modifier.fillMaxWidth().background(BG).padding(horizontal = 14.dp, vertical = 6.dp)) {
                           Text(
                               fmtMs(curTenth * 100) + " / " + fmtMs(dur),
@@ -1411,26 +1421,28 @@ jobs:
                           )
                           Text(if (saving) "Saving\u2026" else "Keep " + fmtMs(keep), color = DIM, fontSize = 14.sp)
                       }
-                      // BUTTONS: sit ABOVE the visible nav bar
+                      // Buttons row.
                       Row(
                           Modifier
                               .fillMaxWidth()
-                              .windowInsetsPadding(WindowInsets.navigationBars)
                               .background(PANEL)
                               .padding(8.dp),
                           horizontalArrangement = Arrangement.spacedBy(6.dp)
                       ) {
-                          TBtn(
-                              "\u25B6",
-                              if (playing) "Playing" else "Play",
-                              Modifier.weight(1f), hot = playing
-                          ) { play() }
+                          TBtn("\u25B6", if (playing) "Playing" else "Play", Modifier.weight(1f), hot = playing) { play() }
                           TBtn("\u25A0", "Stop", Modifier.weight(1f)) { stopAction() }
                           TBtn("\u25C6", "Mark", Modifier.weight(1f)) { markAction() }
                           TBtn("\u25C7", "Unmark", Modifier.weight(1f)) { unmarkAction() }
                           TBtn("\u2715", if (restore) "Restore" else "Delete", Modifier.weight(1f)) { toggleDelete() }
                           TBtn("\u2B07", "Save", Modifier.weight(1f), enabled = !saving && dur > 0, hot = true) { save() }
                       }
+                      // Bottom spacer reserves the nav-bar height and paints PANEL so buttons sit above the nav bar.
+                      Spacer(
+                          Modifier
+                              .fillMaxWidth()
+                              .windowInsetsBottomHeight(WindowInsets.navigationBars)
+                              .background(PANEL)
+                      )
                   }
               }
           }
