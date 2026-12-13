@@ -164,8 +164,10 @@ jobs:
           <resources>
               <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
                   <item name="android:windowBackground">#FF121212</item>
-                  <item name="android:statusBarColor">#FF121212</item>
-                  <item name="android:navigationBarColor">#FF121212</item>
+                  <item name="android:statusBarColor">#00000000</item>
+                  <item name="android:navigationBarColor">#00000000</item>
+                  <item name="android:windowLightStatusBar">false</item>
+                  <item name="android:windowLightNavigationBar">false</item>
               </style>
           </resources>
           KT_EOF
@@ -1021,11 +1023,15 @@ jobs:
           import androidx.compose.foundation.layout.Column
           import androidx.compose.foundation.layout.Row
           import androidx.compose.foundation.layout.Spacer
+          import androidx.compose.foundation.layout.WindowInsets
           import androidx.compose.foundation.layout.fillMaxSize
           import androidx.compose.foundation.layout.fillMaxWidth
           import androidx.compose.foundation.layout.height
+          import androidx.compose.foundation.layout.navigationBars
           import androidx.compose.foundation.layout.padding
+          import androidx.compose.foundation.layout.statusBars
           import androidx.compose.foundation.layout.width
+          import androidx.compose.foundation.layout.windowInsetsPadding
           import androidx.compose.foundation.shape.RoundedCornerShape
           import androidx.compose.material3.Text
           import androidx.compose.runtime.Composable
@@ -1044,8 +1050,6 @@ jobs:
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.unit.sp
           import androidx.compose.ui.viewinterop.AndroidView
-          import androidx.core.view.ViewCompat
-          import androidx.core.view.WindowInsetsCompat
           import kotlin.math.abs
           import kotlin.math.max
 
@@ -1098,14 +1102,7 @@ jobs:
                       navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
                   )
                   setContent { Screen() }
-                  val content = findViewById<android.view.View>(android.R.id.content)
-                  content.setBackgroundColor(0xFF121212.toInt())
-                  ViewCompat.setOnApplyWindowInsetsListener(content) { v, ins ->
-                      val b = ins.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
-                      v.setPadding(b.left, b.top, b.right, b.bottom)
-                      WindowInsetsCompat.CONSUMED
-                  }
-                  ViewCompat.requestApplyInsets(content)
+                  findViewById<android.view.View>(android.R.id.content).setBackgroundColor(0xFF121212.toInt())
                   handleIntent(intent)
               }
 
@@ -1382,8 +1379,13 @@ jobs:
                   val tgt = if (sel in segs.indices) sel else segIdx(curTenth * 100)
                   val restore = tgt >= 0 && segs[tgt].deleted
                   Column(Modifier.fillMaxSize().background(BG)) {
+                      // HEADER: sits BELOW the visible status bar
                       Row(
-                          Modifier.fillMaxWidth().background(PANEL).padding(horizontal = 14.dp, vertical = 8.dp),
+                          Modifier
+                              .fillMaxWidth()
+                              .windowInsetsPadding(WindowInsets.statusBars)
+                              .background(PANEL)
+                              .padding(horizontal = 14.dp, vertical = 8.dp),
                           verticalAlignment = Alignment.CenterVertically
                       ) {
                           Text(
@@ -1396,6 +1398,7 @@ jobs:
                           Spacer(Modifier.width(6.dp))
                           Pill("+", Modifier.width(48.dp), 24) { wave.zoom(1.5f) }
                       }
+                      // Waveform fills the middle edge-to-edge
                       AndroidView(
                           factory = { wave },
                           modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -1408,8 +1411,13 @@ jobs:
                           )
                           Text(if (saving) "Saving\u2026" else "Keep " + fmtMs(keep), color = DIM, fontSize = 14.sp)
                       }
+                      // BUTTONS: sit ABOVE the visible nav bar
                       Row(
-                          Modifier.fillMaxWidth().background(PANEL).padding(8.dp),
+                          Modifier
+                              .fillMaxWidth()
+                              .windowInsetsPadding(WindowInsets.navigationBars)
+                              .background(PANEL)
+                              .padding(8.dp),
                           horizontalArrangement = Arrangement.spacedBy(6.dp)
                       ) {
                           TBtn(
