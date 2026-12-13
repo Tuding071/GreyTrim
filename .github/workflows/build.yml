@@ -197,6 +197,7 @@ jobs:
           import java.io.File
           import java.io.FileOutputStream
           import java.io.IOException
+          import java.io.OutputStream
           import java.nio.ByteBuffer
           import java.nio.ByteOrder
           import kotlin.math.abs
@@ -257,6 +258,41 @@ jobs:
                   }
               }
 
+              private fun consume(ob: ByteBuffer, enc: Int, ch: Int) {
+                  ob.order(ByteOrder.nativeOrder())
+                  if (enc == AudioFormat.ENCODING_PCM_FLOAT) {
+                      val fb = ob.asFloatBuffer()
+                      val n = fb.remaining() / ch
+                      for (f in 0 until n) {
+                          var m = 0f
+                          for (k in 0 until ch) {
+                              val v = abs(fb.get())
+                              if (v > m) m = v
+                          }
+                          push(m)
+                      }
+                  } else {
+                      val sb = ob.asShortBuffer()
+                      val n = sb.remaining() / ch
+                      for (f in 0 until n) {
+                          var m = 0
+                          for (k in 0 until ch) {
+                              val v = abs(sb.get().toInt())
+                              if (v > m) m = v
+                          }
+                          push(m / 32768f)
+                      }
+                  }
+              }
+
+              private fun finishPeaks() {
+                  if (idx < peaks.size) {
+                      peaks[idx] = cur
+                      if (cur > maxPeak) maxPeak = cur
+                      filled = idx + 1
+                  }
+              }
+
               private fun decode() {
                   val ex = MediaExtractor()
                   var codec: MediaCodec? = null
@@ -267,18 +303,40 @@ jobs:
                       ex.selectTrack(ti)
                       val fmt = ex.getTrackFormat(ti)
                       val mime = fmt.getString(MediaFormat.KEY_MIME) ?: return
+                      sr = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                      var ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                      binEnd = sr.toLong() / BINS_PER_SEC
+                      var lastTick = System.nanoTime()
+                      if (mime == "audio/raw") {
+                          // PCM straight from the extractor (wav, flac): no codec needed
+                          val renc = if (fmt.containsKey(MediaFormat.KEY_PCM_ENCODING))
+                              fmt.getInteger(MediaFormat.KEY_PCM_ENCODING) else AudioFormat.ENCODING_PCM_16BIT
+                          val buf = ByteBuffer.allocate(1 shl 20)
+                          while (!cancel) {
+                              buf.clear()
+                              val n = ex.readSampleData(buf, 0)
+                              if (n < 0) break
+                              buf.position(0)
+                              buf.limit(n)
+                              consume(buf, renc, ch)
+                              ex.advance()
+                              val now = System.nanoTime()
+                              if (now - lastTick > 250_000_000L) {
+                                  lastTick = now
+                                  view.postInvalidate()
+                              }
+                          }
+                          finishPeaks()
+                          return
+                      }
                       val c = MediaCodec.createDecoderByType(mime)
                       codec = c
                       c.configure(fmt, null, null, 0)
                       c.start()
-                      sr = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                      var ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
                       var enc = AudioFormat.ENCODING_PCM_16BIT
-                      binEnd = sr.toLong() / BINS_PER_SEC
                       val info = MediaCodec.BufferInfo()
                       var inDone = false
                       var outDone = false
-                      var lastTick = System.nanoTime()
                       while (!outDone && !cancel) {
                           if (!inDone) {
                               val ii = c.dequeueInputBuffer(5000)
@@ -300,30 +358,7 @@ jobs:
                               if (ob != null && info.size > 0) {
                                   ob.position(info.offset)
                                   ob.limit(info.offset + info.size)
-                                  ob.order(ByteOrder.nativeOrder())
-                                  if (enc == AudioFormat.ENCODING_PCM_FLOAT) {
-                                      val fb = ob.asFloatBuffer()
-                                      val n = fb.remaining() / ch
-                                      for (f in 0 until n) {
-                                          var m = 0f
-                                          for (k in 0 until ch) {
-                                              val v = abs(fb.get())
-                                              if (v > m) m = v
-                                          }
-                                          push(m)
-                                      }
-                                  } else {
-                                      val sb = ob.asShortBuffer()
-                                      val n = sb.remaining() / ch
-                                      for (f in 0 until n) {
-                                          var m = 0
-                                          for (k in 0 until ch) {
-                                              val v = abs(sb.get().toInt())
-                                              if (v > m) m = v
-                                          }
-                                          push(m / 32768f)
-                                      }
-                                  }
+                                  consume(ob, enc, ch)
                               }
                               c.releaseOutputBuffer(oi, false)
                               if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outDone = true
@@ -340,11 +375,7 @@ jobs:
                                   nf.getInteger(MediaFormat.KEY_PCM_ENCODING) else AudioFormat.ENCODING_PCM_16BIT
                           }
                       }
-                      if (idx < peaks.size) {
-                          peaks[idx] = cur
-                          if (cur > maxPeak) maxPeak = cur
-                          filled = idx + 1
-                      }
+                      finishPeaks()
                   } finally {
                       try { codec?.stop() } catch (_: Throwable) { }
                       try { codec?.release() } catch (_: Throwable) { }
@@ -389,6 +420,22 @@ jobs:
                   return Out(pfd) { ok -> if (!ok) f.delete() }
               }
 
+              private fun flacEncOk(): Boolean = try {
+                  MediaCodec.createEncoderByType("audio/flac").release()
+                  true
+              } catch (_: Throwable) {
+                  false
+              }
+
+              private fun csd(fmt: MediaFormat, key: String): ByteArray? {
+                  val b = fmt.getByteBuffer(key) ?: return null
+                  val d = b.duplicate()
+                  d.position(0)
+                  val a = ByteArray(d.remaining())
+                  d.get(a)
+                  return a
+              }
+
               /** ranges in microseconds, sorted, non-overlapping. Returns a status message. */
               fun save(ctx: Context, uri: Uri, srcName: String, ranges: List<LongArray>): String {
                   val ex = MediaExtractor()
@@ -399,8 +446,18 @@ jobs:
                       ex.selectTrack(ti)
                       val fmt = ex.getTrackFormat(ti)
                       val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
+                      val pe = if (fmt.containsKey(MediaFormat.KEY_PCM_ENCODING))
+                          fmt.getInteger(MediaFormat.KEY_PCM_ENCODING) else AudioFormat.ENCODING_PCM_16BIT
+                      val flacName = srcName.endsWith(".flac", true)
+                      // mode: -1 raw frames, -2 wav, -3 flac (PCM -> FLAC, lossless), -4 flac frames, >=0 muxer
                       val (ext, outMime, mode) = when {
                           mime == "audio/mpeg" -> Triple("mp3", "audio/mpeg", -1)
+                          mime == "audio/mpeg-L2" -> Triple("mp2", "audio/mpeg", -1)
+                          mime == "audio/ac3" -> Triple("ac3", "audio/ac3", -1)
+                          mime == "audio/eac3" -> Triple("eac3", "audio/eac3", -1)
+                          mime == "audio/flac" -> Triple("flac", "audio/flac", -4)
+                          mime == "audio/raw" && flacName && pe == AudioFormat.ENCODING_PCM_16BIT && flacEncOk() ->
+                              Triple("flac", "audio/flac", -3)
                           mime == "audio/raw" -> Triple("wav", "audio/x-wav", -2)
                           mime == "audio/mp4a-latm" ->
                               Triple("m4a", "audio/mp4", MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -418,8 +475,21 @@ jobs:
                       var ok = false
                       try {
                           when (mode) {
-                              -1 -> {
+                              -1, -4 -> {
                                   val os = BufferedOutputStream(FileOutputStream(out.pfd.fileDescriptor), 1 shl 16)
+                                  if (mode == -4) {
+                                      val cs = csd(fmt, "csd-0") ?: throw IOException("FLAC header missing")
+                                      if (cs.size >= 4 && String(cs, 0, 4, Charsets.ISO_8859_1) == "fLaC") {
+                                          os.write(cs)
+                                      } else {
+                                          os.write("fLaC".toByteArray())
+                                          os.write(0x80)
+                                          os.write((cs.size shr 16) and 255)
+                                          os.write((cs.size shr 8) and 255)
+                                          os.write(cs.size and 255)
+                                          os.write(cs)
+                                      }
+                                  }
                                   val n = copy(ex, ranges) { b, size, _, _ -> os.write(b.array(), 0, size) }
                                   os.flush()
                                   if (n == 0) throw IOException("Nothing written")
@@ -427,8 +497,6 @@ jobs:
                               -2 -> {
                                   val sr = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                                   val ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                                  val pe = if (fmt.containsKey(MediaFormat.KEY_PCM_ENCODING))
-                                      fmt.getInteger(MediaFormat.KEY_PCM_ENCODING) else AudioFormat.ENCODING_PCM_16BIT
                                   val bits = when (pe) { AudioFormat.ENCODING_PCM_8BIT -> 8; AudioFormat.ENCODING_PCM_FLOAT -> 32; else -> 16 }
                                   val code = if (pe == AudioFormat.ENCODING_PCM_FLOAT) 3 else 1
                                   val chn = FileOutputStream(out.pfd.fileDescriptor).channel
@@ -441,6 +509,14 @@ jobs:
                                   if (n == 0) throw IOException("Nothing written")
                                   chn.position(0)
                                   chn.write(ByteBuffer.wrap(wavHeader(len, sr, ch, bits, code)))
+                              }
+                              -3 -> {
+                                  val sr = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                                  val ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                                  val os = BufferedOutputStream(FileOutputStream(out.pfd.fileDescriptor), 1 shl 16)
+                                  val n = flacEncode(ex, ranges, sr, ch, os)
+                                  os.flush()
+                                  if (n == 0) throw IOException("Nothing written")
                               }
                               else -> {
                                   val mux = MediaMuxer(out.pfd.fileDescriptor, mode)
@@ -464,6 +540,82 @@ jobs:
                       return if (Build.VERSION.SDK_INT >= 29) "Saved: Music/GreyTrim/$name" else "Saved in app Music folder: $name"
                   } finally {
                       ex.release()
+                  }
+              }
+
+              /** FLAC is lossless: PCM from the FLAC file goes back into FLAC with identical samples. */
+              private fun flacEncode(ex: MediaExtractor, ranges: List<LongArray>, sr: Int, ch: Int, os: OutputStream): Int {
+                  val ef = MediaFormat.createAudioFormat("audio/flac", sr, ch)
+                  ef.setInteger(MediaFormat.KEY_FLAC_COMPRESSION_LEVEL, 5)
+                  val enc = MediaCodec.createEncoderByType("audio/flac")
+                  try {
+                      enc.configure(ef, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                      enc.start()
+                      val info = MediaCodec.BufferInfo()
+                      var eos = false
+                      var first = true
+                      fun drain(timeoutUs: Long) {
+                          while (true) {
+                              val oi = enc.dequeueOutputBuffer(info, timeoutUs)
+                              if (oi >= 0) {
+                                  val ob = enc.getOutputBuffer(oi)!!
+                                  if (info.size > 0) {
+                                      val arr = ByteArray(info.size)
+                                      ob.position(info.offset)
+                                      ob.limit(info.offset + info.size)
+                                      ob.get(arr)
+                                      if (first) {
+                                          first = false
+                                          if (arr.size < 4 || String(arr, 0, 4, Charsets.ISO_8859_1) != "fLaC") os.write("fLaC".toByteArray())
+                                      }
+                                      os.write(arr)
+                                  }
+                                  enc.releaseOutputBuffer(oi, false)
+                                  if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                      eos = true
+                                      return
+                                  }
+                              } else if (oi == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                                  return
+                              }
+                          }
+                      }
+                      val fs = 2 * ch
+                      var bytes = 0L
+                      val n = copy(ex, ranges) { b, size, _, _ ->
+                          val src = b.array()
+                          var off = 0
+                          while (off < size) {
+                              val ii = enc.dequeueInputBuffer(10000)
+                              if (ii < 0) {
+                                  drain(0)
+                                  continue
+                              }
+                              val ib = enc.getInputBuffer(ii)!!
+                              ib.clear()
+                              var k = minOf(ib.capacity(), size - off)
+                              if (k < size - off) k -= k % fs
+                              if (k <= 0) throw IOException("FLAC encoder buffer too small")
+                              ib.put(src, off, k)
+                              enc.queueInputBuffer(ii, 0, k, bytes / fs * 1_000_000L / sr, 0)
+                              off += k
+                              bytes += k
+                              drain(0)
+                          }
+                      }
+                      var ii = -1
+                      var tries = 0
+                      while (ii < 0 && tries++ < 3000) {
+                          ii = enc.dequeueInputBuffer(10000)
+                          if (ii < 0) drain(0)
+                      }
+                      if (ii >= 0) enc.queueInputBuffer(ii, 0, 0, bytes / fs * 1_000_000L / sr, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                      tries = 0
+                      while (!eos && tries++ < 3000) drain(10000)
+                      return n
+                  } finally {
+                      try { enc.stop() } catch (_: Throwable) { }
+                      enc.release()
                   }
               }
 
@@ -552,7 +704,6 @@ jobs:
               var onSeek: (Long) -> Unit = {}
               var onPos: (Long) -> Unit = {}
               var onTapSeg: (Int) -> Unit = {}
-              var onOpen: () -> Unit = {}
 
               var pps = 100f
                   private set
@@ -619,10 +770,7 @@ jobs:
                   }
 
                   override fun onSingleTapUp(e: MotionEvent): Boolean {
-                      if (durMs <= 0) {
-                          onOpen()
-                          return true
-                      }
+                      if (durMs <= 0) return true
                       val t = posD + (e.x - width / 2f) / pps * 1000.0
                       var hit = -1
                       if (t >= 0 && t < durMs) {
@@ -725,7 +873,7 @@ jobs:
                   c.drawColor(0xFF121212.toInt())
 
                   if (durMs <= 0) {
-                      c.drawText("Tap here or press Open to choose audio", cx, h / 2f, pBig)
+                      c.drawText("Press \"Add audio\" to start", cx, h / 2f, pBig)
                       return
                   }
                   val mid = top + (h - top) / 2f
@@ -876,9 +1024,7 @@ jobs:
           import androidx.compose.foundation.layout.fillMaxSize
           import androidx.compose.foundation.layout.fillMaxWidth
           import androidx.compose.foundation.layout.height
-          import androidx.compose.foundation.layout.navigationBarsPadding
           import androidx.compose.foundation.layout.padding
-          import androidx.compose.foundation.layout.statusBarsPadding
           import androidx.compose.foundation.layout.width
           import androidx.compose.foundation.shape.RoundedCornerShape
           import androidx.compose.material3.Text
@@ -898,6 +1044,8 @@ jobs:
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.unit.sp
           import androidx.compose.ui.viewinterop.AndroidView
+          import androidx.core.view.ViewCompat
+          import androidx.core.view.WindowInsetsCompat
           import kotlin.math.abs
           import kotlin.math.max
 
@@ -924,6 +1072,7 @@ jobs:
               private var dec: PeakDecoder? = null
               private var mp: MediaPlayer? = null
               private var lastJump = 0L
+              private var stopped = false
               private val handler = Handler(Looper.getMainLooper())
 
               private val picker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
@@ -934,8 +1083,8 @@ jobs:
                   WaveView(this).also { w ->
                       w.onPos = { ms -> curTenth = ms / 100 }
                       w.onTapSeg = { i -> sel = if (i == sel) -1 else i }
-                      w.onOpen = { open() }
                       w.onSeek = { ms ->
+                          stopped = false
                           if (playing) mp?.seekTo(ms, MediaPlayer.SEEK_CLOSEST)
                           lastJump = SystemClock.uptimeMillis()
                       }
@@ -949,6 +1098,14 @@ jobs:
                       navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
                   )
                   setContent { Screen() }
+                  val content = findViewById<android.view.View>(android.R.id.content)
+                  content.setBackgroundColor(0xFF121212.toInt())
+                  ViewCompat.setOnApplyWindowInsetsListener(content) { v, ins ->
+                      val b = ins.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+                      v.setPadding(b.left, b.top, b.right, b.bottom)
+                      WindowInsetsCompat.CONSUMED
+                  }
+                  ViewCompat.requestApplyInsets(content)
                   handleIntent(intent)
               }
 
@@ -976,7 +1133,7 @@ jobs:
 
               private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
 
-              private fun open() = picker.launch(arrayOf("audio/*"))
+              private fun open() = picker.launch(arrayOf("audio/*", "video/*", "application/ogg", "application/octet-stream"))
 
               private fun nameOf(u: Uri): String {
                   try {
@@ -1047,21 +1204,36 @@ jobs:
                   if (dur <= 0) return
                   val t = wave.posMs
                   val thr = max(20L, (12f / wave.pps * 1000f).toLong())
-                  val b = (1 until segs.size).firstOrNull { abs(segs[it].start - t) <= thr }
+                  if ((1 until segs.size).any { abs(segs[it].start - t) <= thr }) return
+                  val k = segIdx(t)
+                  if (k < 0) return
                   val l = segs.toMutableList()
-                  if (b != null) {
-                      val a = l[b - 1]
-                      val c = l[b]
-                      l[b - 1] = Seg(a.start, c.end, a.deleted && c.deleted)
-                      l.removeAt(b)
-                  } else {
-                      val k = segIdx(t)
-                      if (k < 0) return
-                      val s = l[k]
-                      if (t - s.start < 20 || s.end - t < 20) return
-                      l[k] = Seg(s.start, t, s.deleted)
-                      l.add(k + 1, Seg(t, s.end, s.deleted))
+                  val s = l[k]
+                  if (t - s.start < 20 || s.end - t < 20) return
+                  l[k] = Seg(s.start, t, s.deleted)
+                  l.add(k + 1, Seg(t, s.end, s.deleted))
+                  segs = l
+                  sel = -1
+              }
+
+              private fun unmarkAction() {
+                  val t = wave.posMs
+                  var best = -1
+                  var bd = Long.MAX_VALUE
+                  for (i in 1 until segs.size) {
+                      val dd = abs(segs[i].start - t)
+                      if (dd < bd) { bd = dd; best = i }
                   }
+                  val vis = (wave.width / 2f / wave.pps * 1000f).toLong()
+                  if (best < 0 || bd > vis) {
+                      toast("No mark near the center line")
+                      return
+                  }
+                  val l = segs.toMutableList()
+                  val a = l[best - 1]
+                  val c = l[best]
+                  l[best - 1] = Seg(a.start, c.end, a.deleted && c.deleted)
+                  l.removeAt(best)
                   segs = l
                   sel = -1
               }
@@ -1101,13 +1273,19 @@ jobs:
 
               private fun play() {
                   if (dur <= 0) {
-                      open()
+                      toast("Add audio first")
                       return
                   }
                   if (playing) return
                   val p = ensurePlayer() ?: return
                   var t = wave.posMs
-                  if (t >= dur - 30) t = 0
+                  if (t >= dur - 30) {
+                      t = 0
+                  } else if (stopped) {
+                      val k0 = segIdx(t)
+                      if (k0 >= 0) t = segs[k0].start
+                  }
+                  stopped = false
                   val i = segIdx(t)
                   if (i >= 0 && segs[i].deleted) {
                       val n = nextKept(i)
@@ -1158,7 +1336,12 @@ jobs:
               }
 
               private fun stopAction() {
-                  if (playing) finishPlay(false) else wave.setPos(0, true)
+                  if (playing) {
+                      finishPlay(false)
+                      stopped = true
+                  } else {
+                      wave.setPos(0, true)
+                  }
               }
 
               // ---- save (lossless) ----
@@ -1198,20 +1381,17 @@ jobs:
                   val keep = remember(segs) { segs.filter { !it.deleted }.sumOf { it.end - it.start } }
                   val tgt = if (sel in segs.indices) sel else segIdx(curTenth * 100)
                   val restore = tgt >= 0 && segs[tgt].deleted
-                  val pos = curTenth * 100
-                  Column(Modifier.fillMaxSize().background(BG).statusBarsPadding().navigationBarsPadding()) {
+                  Column(Modifier.fillMaxSize().background(BG)) {
                       Row(
                           Modifier.fillMaxWidth().background(PANEL).padding(horizontal = 14.dp, vertical = 8.dp),
                           verticalAlignment = Alignment.CenterVertically
                       ) {
                           Text(
-                              "GreyTrim", color = Color.White, fontSize = 20.sp,
+                              "GreyTrim", color = Color.White, fontSize = 18.sp,
                               fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f)
                           )
-                          Pill("Open", Modifier.width(64.dp), 15) { open() }
-                          Spacer(Modifier.width(14.dp))
-                          Text("zoom", color = DIM, fontSize = 11.sp)
-                          Spacer(Modifier.width(6.dp))
+                          Pill("Add audio", Modifier.width(88.dp), 14) { open() }
+                          Spacer(Modifier.width(10.dp))
                           Pill("\u2212", Modifier.width(48.dp), 24) { wave.zoom(1f / 1.5f) }
                           Spacer(Modifier.width(6.dp))
                           Pill("+", Modifier.width(48.dp), 24) { wave.zoom(1.5f) }
@@ -1229,16 +1409,17 @@ jobs:
                           Text(if (saving) "Saving\u2026" else "Keep " + fmtMs(keep), color = DIM, fontSize = 14.sp)
                       }
                       Row(
-                          Modifier.fillMaxWidth().background(PANEL).padding(10.dp),
-                          horizontalArrangement = Arrangement.spacedBy(8.dp)
+                          Modifier.fillMaxWidth().background(PANEL).padding(8.dp),
+                          horizontalArrangement = Arrangement.spacedBy(6.dp)
                       ) {
                           TBtn(
                               "\u25B6",
-                              if (playing) "Playing" else if (pos in 1 until dur - 100) "Resume" else "Play",
+                              if (playing) "Playing" else "Play",
                               Modifier.weight(1f), hot = playing
                           ) { play() }
                           TBtn("\u25A0", "Stop", Modifier.weight(1f)) { stopAction() }
                           TBtn("\u25C6", "Mark", Modifier.weight(1f)) { markAction() }
+                          TBtn("\u25C7", "Unmark", Modifier.weight(1f)) { unmarkAction() }
                           TBtn("\u2715", if (restore) "Restore" else "Delete", Modifier.weight(1f)) { toggleDelete() }
                           TBtn("\u2B07", "Save", Modifier.weight(1f), enabled = !saving && dur > 0, hot = true) { save() }
                       }
@@ -1269,7 +1450,7 @@ jobs:
                   verticalArrangement = Arrangement.Center
               ) {
                   Text(sym, color = fg, fontSize = 22.sp)
-                  Text(label, color = fg, fontSize = 12.sp)
+                  Text(label, color = fg, fontSize = 11.sp, maxLines = 1)
               }
           }
           KT_EOF
