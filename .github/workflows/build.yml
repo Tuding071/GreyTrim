@@ -1491,6 +1491,10 @@ jobs:
                   if (u != null) loadUri(u)
               }
 
+              private val picker2 = registerForActivityResult(ActivityResultContracts.GetContent()) { u ->
+                  if (u != null) loadUri(u)
+              }
+
               private val wave by lazy {
                   WaveView(this).also { w ->
                       w.onPos = { ms -> curTenth = ms / 100 }
@@ -1538,6 +1542,8 @@ jobs:
               private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
 
               private fun open() = picker.launch(arrayOf("*/*"))
+
+              private fun browse() = picker2.launch("*/*")
 
               private fun nameOf(u: Uri): String {
                   try {
@@ -1816,8 +1822,9 @@ jobs:
                           horizontalArrangement = Arrangement.spacedBy(6.dp)
                       ) {
                           Pill("Add audio", Modifier.weight(2f), 16) { open() }
-                          Pill("\u2212 Zoom", Modifier.weight(1f), 16) { wave.zoom(1f / 1.5f) }
-                          Pill("+ Zoom", Modifier.weight(1f), 16) { wave.zoom(1.5f) }
+                          Pill("Browse", Modifier.weight(1.6f), 16) { browse() }
+                          Pill("\u2212", Modifier.weight(1f), 22) { wave.zoom(1f / 1.5f) }
+                          Pill("+", Modifier.weight(1f), 22) { wave.zoom(1.5f) }
                       }
                       // Buttons row
                       Row(
