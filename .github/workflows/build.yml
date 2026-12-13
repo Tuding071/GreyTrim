@@ -153,6 +153,7 @@ jobs:
                           <category android:name="android.intent.category.DEFAULT" />
                           <category android:name="android.intent.category.BROWSABLE" />
                           <data android:mimeType="audio/*" />
+                          <data android:mimeType="application/ogg" />
                       </intent-filter>
                   </activity>
               </application>
@@ -204,6 +205,7 @@ jobs:
           import java.io.OutputStream
           import java.nio.ByteBuffer
           import java.nio.ByteOrder
+          import java.nio.channels.FileChannel
           import kotlin.math.abs
 
           data class Seg(val start: Long, val end: Long, val deleted: Boolean)
@@ -388,6 +390,377 @@ jobs:
               }
           }
 
+          fun csdBytes(fmt: MediaFormat, key: String): ByteArray? {
+              val b = fmt.getByteBuffer(key) ?: return null
+              val d = b.duplicate()
+              d.position(0)
+              val a = ByteArray(d.remaining())
+              d.get(a)
+              return a
+          }
+
+          fun flacPcmOk(pe: Int, fmt: MediaFormat): Boolean {
+              val ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+              return ch in 1..8 && (pe == AudioFormat.ENCODING_PCM_16BIT || pe == AudioFormat.ENCODING_PCM_FLOAT)
+          }
+
+          private val OGG_CRC = IntArray(256).also { t ->
+              for (i in 0 until 256) {
+                  var r = i shl 24
+                  for (k in 0 until 8) r = if ((r and Int.MIN_VALUE) != 0) (r shl 1) xor 0x04C11DB7 else r shl 1
+                  t[i] = r
+              }
+          }
+
+          private fun oggCrc(b: ByteArray): Int {
+              var c = 0
+              for (x in b) c = (c shl 8) xor OGG_CRC[((c ushr 24) xor (x.toInt() and 255)) and 255]
+              return c
+          }
+
+          private val FLAC_CRC16 = IntArray(256).also { t ->
+              for (i in 0 until 256) {
+                  var c = i shl 8
+                  for (k in 0 until 8) c = if ((c and 0x8000) != 0) ((c shl 1) xor 0x8005) and 0xFFFF else (c shl 1) and 0xFFFF
+                  t[i] = c
+              }
+          }
+
+          private fun crc16(b: ByteArray, len: Int): Int {
+              var c = 0
+              for (i in 0 until len) c = ((c shl 8) and 0xFFFF) xor FLAC_CRC16[((c shr 8) xor (b[i].toInt() and 255)) and 255]
+              return c
+          }
+
+          private fun crc8(b: ByteArray, len: Int): Int {
+              var c = 0
+              for (i in 0 until len) {
+                  c = c xor (b[i].toInt() and 255)
+                  for (k in 0 until 8) c = if ((c and 0x80) != 0) ((c shl 1) xor 0x07) and 255 else (c shl 1) and 255
+              }
+              return c
+          }
+
+          private class BitW {
+              var buf = ByteArray(1 shl 16)
+              var bytes = 0
+              private var acc = 0L
+              private var accN = 0
+
+              private fun put(b: Int) {
+                  if (bytes == buf.size) buf = buf.copyOf(buf.size * 2)
+                  buf[bytes++] = b.toByte()
+              }
+
+              fun bits(v: Long, n: Int) {
+                  if (n <= 0) return
+                  acc = (acc shl n) or (v and ((1L shl n) - 1))
+                  accN += n
+                  while (accN >= 8) {
+                      accN -= 8
+                      put(((acc shr accN) and 255L).toInt())
+                  }
+                  acc = acc and ((1L shl accN) - 1)
+              }
+
+              fun bits(v: Int, n: Int) = bits(v.toLong(), n)
+
+              fun zeros(q: Long) {
+                  var r = q
+                  while (r > 0) {
+                      val c = if (r > 24) 24 else r.toInt()
+                      bits(0L, c)
+                      r -= c
+                  }
+              }
+
+              fun align() { if (accN > 0) bits(0L, 8 - accN) }
+
+              fun reset() { bytes = 0; acc = 0L; accN = 0 }
+          }
+
+          /** Pure-Kotlin FLAC writer (fixed predictors + Rice). Needs no device encoder, handles 16 and 24 bit. */
+          class FlacWriter(private val chn: FileChannel, sr: Int, private val ch: Int, private val bps: Int) {
+              private val blk = 4096
+              private val x = Array(ch) { IntArray(blk) }
+              private val res = LongArray(blk)
+              private var fill = 0
+              private var total = 0L
+              private var frameNo = 0L
+              private val pend = ByteArray(64)
+              private var pendN = 0
+              private val w = BitW()
+              private val mask = (1L shl bps) - 1
+              private val head: ByteArray
+
+              init {
+                  val h = BitW()
+                  for (c in "fLaC") h.bits(c.code, 8)
+                  h.bits(0x80, 8)
+                  h.bits(34, 24)
+                  h.bits(blk, 16)
+                  h.bits(blk, 16)
+                  h.bits(0, 24)
+                  h.bits(0, 24)
+                  h.bits(sr, 20)
+                  h.bits(ch - 1, 3)
+                  h.bits(bps - 1, 5)
+                  h.bits(0, 18)
+                  h.bits(0, 18)
+                  for (i in 0 until 16) h.bits(0, 8)
+                  head = h.buf.copyOf(h.bytes)
+                  chn.write(ByteBuffer.wrap(head))
+              }
+
+              fun feed(src: ByteArray, size: Int, flt: Boolean) {
+                  val bw = if (flt) 4 else 2
+                  val fb = bw * ch
+                  val data: ByteArray
+                  val len: Int
+                  if (pendN == 0) {
+                      data = src
+                      len = size
+                  } else {
+                      data = ByteArray(pendN + size)
+                      System.arraycopy(pend, 0, data, 0, pendN)
+                      System.arraycopy(src, 0, data, pendN, size)
+                      len = pendN + size
+                  }
+                  val bb = ByteBuffer.wrap(data, 0, len).order(ByteOrder.nativeOrder())
+                  val frames = len / fb
+                  var p = 0
+                  for (f in 0 until frames) {
+                      for (c in 0 until ch) {
+                          val v = if (flt) Math.round(bb.getFloat(p) * 8388608f).coerceIn(-8388608, 8388607)
+                          else bb.getShort(p).toInt()
+                          p += bw
+                          x[c][fill] = v
+                      }
+                      fill++
+                      if (fill == blk) {
+                          encode(blk)
+                          fill = 0
+                      }
+                  }
+                  pendN = len - frames * fb
+                  if (pendN > 0) System.arraycopy(data, frames * fb, pend, 0, pendN)
+              }
+
+              fun finish() {
+                  if (fill > 0) {
+                      encode(fill)
+                      fill = 0
+                  }
+                  val b13 = head[21].toInt() and 0xF0
+                  val o = byteArrayOf(
+                      (b13 or ((total shr 32) and 0xF).toInt()).toByte(),
+                      (total shr 24).toByte(), (total shr 16).toByte(), (total shr 8).toByte(), total.toByte()
+                  )
+                  chn.position(21)
+                  chn.write(ByteBuffer.wrap(o))
+              }
+
+              private fun utf8(v: Long) {
+                  if (v < 0x80) {
+                      w.bits(v, 8)
+                      return
+                  }
+                  val nb = when {
+                      v < 0x800 -> 2
+                      v < 0x10000 -> 3
+                      v < 0x200000 -> 4
+                      v < 0x4000000 -> 5
+                      v < 0x80000000L -> 6
+                      else -> 7
+                  }
+                  w.bits(((0xFF00 shr nb) and 0xFF).toLong() or (v shr (6 * (nb - 1))), 8)
+                  for (i in nb - 2 downTo 0) w.bits(0x80L or ((v shr (6 * i)) and 0x3FL), 8)
+              }
+
+              private fun encode(n: Int) {
+                  w.reset()
+                  w.bits(0xFFF8, 16)
+                  val bsc = if (n == 4096) 12 else if (n <= 256) 6 else 7
+                  w.bits(bsc, 4)
+                  w.bits(0, 4)
+                  w.bits(ch - 1, 4)
+                  w.bits(0, 3)
+                  w.bits(0, 1)
+                  utf8(frameNo)
+                  if (bsc == 6) w.bits(n - 1, 8) else if (bsc == 7) w.bits(n - 1, 16)
+                  w.bits(crc8(w.buf, w.bytes), 8)
+                  for (c in 0 until ch) sub(x[c], n)
+                  w.align()
+                  w.bits(crc16(w.buf, w.bytes), 16)
+                  chn.write(ByteBuffer.wrap(w.buf, 0, w.bytes))
+                  total += n
+                  frameNo++
+              }
+
+              private fun r(s: IntArray, i: Int, o: Int): Long = when (o) {
+                  0 -> s[i].toLong()
+                  1 -> s[i].toLong() - s[i - 1]
+                  2 -> s[i].toLong() - 2L * s[i - 1] + s[i - 2]
+                  3 -> s[i].toLong() - 3L * s[i - 1] + 3L * s[i - 2] - s[i - 3]
+                  else -> s[i].toLong() - 4L * s[i - 1] + 6L * s[i - 2] - 4L * s[i - 3] + s[i - 4]
+              }
+
+              private fun sub(s: IntArray, n: Int) {
+                  var same = true
+                  for (i in 1 until n) if (s[i] != s[0]) { same = false; break }
+                  if (same) {
+                      w.bits(0, 8)
+                      w.bits(s[0].toLong() and mask, bps)
+                      return
+                  }
+                  val maxO = if (n > 4) 4 else 0
+                  var bestO = 0
+                  var bestSum = Long.MAX_VALUE
+                  for (o in 0..maxO) {
+                      var sum = 0L
+                      for (i in o until n) {
+                          val e = r(s, i, o)
+                          sum += if (e < 0) -e else e
+                      }
+                      if (sum < bestSum) { bestSum = sum; bestO = o }
+                  }
+                  for (i in bestO until n) res[i] = r(s, i, bestO)
+                  val cntR = (n - bestO).coerceAtLeast(1)
+                  val mean = bestSum / cntR
+                  var k = 0
+                  while (k < 14 && (mean shr (k + 1)) > 0) k++
+                  var est = 0L
+                  for (i in bestO until n) {
+                      val e = res[i]
+                      val zz = (e shl 1) xor (e shr 63)
+                      est += (zz ushr k) + 1 + k
+                  }
+                  if (est + bestO.toLong() * bps + 16 >= n.toLong() * bps) {
+                      w.bits(2, 8)
+                      for (i in 0 until n) w.bits(s[i].toLong() and mask, bps)
+                      return
+                  }
+                  w.bits((8 + bestO) shl 1, 8)
+                  for (i in 0 until bestO) w.bits(s[i].toLong() and mask, bps)
+                  w.bits(0, 2)
+                  w.bits(0, 4)
+                  w.bits(k, 4)
+                  for (i in bestO until n) {
+                      val e = res[i]
+                      val zz = (e shl 1) xor (e shr 63)
+                      w.zeros(zz ushr k)
+                      w.bits((1L shl k) or (zz and ((1L shl k) - 1)), k + 1)
+                  }
+              }
+          }
+
+          /** Writes Opus packets into an Ogg stream by hand (no device muxer needed). */
+          class OggOpusWriter(private val os: OutputStream, fmt: MediaFormat, startUs: Long) {
+              private val serial = (System.nanoTime() and 0x7FFFFFFFL).toInt()
+              private var seq = 0
+              private var gran = 0L
+              private val pend = ArrayList<ByteArray>()
+              private var pendSeg = 0
+              private var pendBytes = 0
+
+              init {
+                  val ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                  val h0 = csdBytes(fmt, "csd-0")
+                  val head: ByteArray =
+                      if (h0 != null && h0.size >= 19 && String(h0, 0, 8, Charsets.ISO_8859_1) == "OpusHead") {
+                          h0.copyOf()
+                      } else {
+                          val bb = ByteBuffer.allocate(19).order(ByteOrder.LITTLE_ENDIAN)
+                          bb.put("OpusHead".toByteArray())
+                          bb.put(1.toByte())
+                          bb.put(ch.toByte())
+                          bb.putShort(3840.toShort())
+                          bb.putInt(48000)
+                          bb.putShort(0.toShort())
+                          bb.put(0.toByte())
+                          bb.array()
+                      }
+                  if (startUs > 0) {
+                      head[10] = 0
+                      head[11] = 0
+                  }
+                  gran = (head[10].toLong() and 255L) or ((head[11].toLong() and 255L) shl 8)
+                  val tags = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+                  tags.put("OpusTags".toByteArray())
+                  tags.putInt(8)
+                  tags.put("GreyTrim".toByteArray())
+                  tags.putInt(0)
+                  page(2, 0L, listOf(head))
+                  page(0, 0L, listOf(tags.array()))
+              }
+
+              private fun samplesOf(p: ByteArray): Int {
+                  if (p.isEmpty()) return 0
+                  val toc = p[0].toInt() and 255
+                  val cfg = toc shr 3
+                  val fs = when {
+                      cfg < 12 -> intArrayOf(480, 960, 1920, 2880)[cfg and 3]
+                      cfg < 16 -> if ((cfg and 1) == 0) 480 else 960
+                      else -> intArrayOf(120, 240, 480, 960)[cfg and 3]
+                  }
+                  val frames = when (toc and 3) {
+                      0 -> 1
+                      1, 2 -> 2
+                      else -> if (p.size > 1) p[1].toInt() and 63 else 0
+                  }
+                  return fs * frames
+              }
+
+              fun add(p: ByteArray) {
+                  val segs = p.size / 255 + 1
+                  if (pendSeg + segs > 255 || pendBytes > 60000) flush(false)
+                  pend.add(p)
+                  pendSeg += segs
+                  pendBytes += p.size
+                  gran += samplesOf(p)
+              }
+
+              private fun flush(eos: Boolean) {
+                  if (pend.isEmpty()) return
+                  page(if (eos) 4 else 0, gran, pend)
+                  pend.clear()
+                  pendSeg = 0
+                  pendBytes = 0
+              }
+
+              fun finish() = flush(true)
+
+              private fun page(flags: Int, g: Long, pk: List<ByteArray>) {
+                  var segCount = 0
+                  var dataLen = 0
+                  for (p in pk) {
+                      segCount += p.size / 255 + 1
+                      dataLen += p.size
+                  }
+                  val out = ByteArray(27 + segCount + dataLen)
+                  val bb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+                  bb.put("OggS".toByteArray())
+                  bb.put(0.toByte())
+                  bb.put(flags.toByte())
+                  bb.putLong(g)
+                  bb.putInt(serial)
+                  bb.putInt(seq++)
+                  bb.putInt(0)
+                  bb.put(segCount.toByte())
+                  for (p in pk) {
+                      var n = p.size
+                      while (n >= 255) {
+                          bb.put(255.toByte())
+                          n -= 255
+                      }
+                      bb.put(n.toByte())
+                  }
+                  for (p in pk) bb.put(p)
+                  bb.putInt(22, oggCrc(out))
+                  os.write(out)
+              }
+          }
+
           /** Lossless cut: copies the compressed samples as-is (no decode, no re-encode). */
           object Lossless {
               private class Out(val pfd: ParcelFileDescriptor, val finish: (Boolean) -> Unit)
@@ -460,14 +833,15 @@ jobs:
                           mime == "audio/ac3" -> Triple("ac3", "audio/ac3", -1)
                           mime == "audio/eac3" -> Triple("eac3", "audio/eac3", -1)
                           mime == "audio/flac" -> Triple("flac", "audio/flac", -4)
-                          mime == "audio/raw" && flacName && pe == AudioFormat.ENCODING_PCM_16BIT && flacEncOk() ->
+                          mime == "audio/raw" && flacName && flacPcmOk(pe, fmt) ->
                               Triple("flac", "audio/flac", -3)
                           mime == "audio/raw" -> Triple("wav", "audio/x-wav", -2)
                           mime == "audio/mp4a-latm" ->
                               Triple("m4a", "audio/mp4", MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
                           mime == "audio/3gpp" || mime == "audio/amr-wb" ->
                               Triple("3gp", "audio/3gpp", MediaMuxer.OutputFormat.MUXER_OUTPUT_3GPP)
-                          mime == "audio/opus" || mime == "audio/vorbis" ->
+                          mime == "audio/opus" -> Triple("ogg", "audio/ogg", -5)
+                          mime == "audio/vorbis" ->
                               if (Build.VERSION.SDK_INT >= 29)
                                   Triple("ogg", "audio/ogg", MediaMuxer.OutputFormat.MUXER_OUTPUT_OGG)
                               else Triple("webm", "audio/webm", MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM)
@@ -506,7 +880,7 @@ jobs:
                                   val chn = FileOutputStream(out.pfd.fileDescriptor).channel
                                   chn.position(44)
                                   var len = 0L
-                                  val n = copy(ex, ranges) { b, size, _, _ ->
+                                  val n = copy(ex, ranges, ch * bits / 8, sr) { b, size, _, _ ->
                                       chn.write(ByteBuffer.wrap(b.array(), 0, size))
                                       len += size
                                   }
@@ -517,10 +891,22 @@ jobs:
                               -3 -> {
                                   val sr = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                                   val ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                                  val os = BufferedOutputStream(FileOutputStream(out.pfd.fileDescriptor), 1 shl 16)
-                                  val n = flacEncode(ex, ranges, sr, ch, os)
-                                  os.flush()
+                                  val flt = pe == AudioFormat.ENCODING_PCM_FLOAT
+                                  val chn = FileOutputStream(out.pfd.fileDescriptor).channel
+                                  val fw = FlacWriter(chn, sr, ch, if (flt) 24 else 16)
+                                  val n = copy(ex, ranges, ch * (if (flt) 4 else 2), sr) { b, size, _, _ ->
+                                      fw.feed(b.array(), size, flt)
+                                  }
                                   if (n == 0) throw IOException("Nothing written")
+                                  fw.finish()
+                              }
+                              -5 -> {
+                                  val os = BufferedOutputStream(FileOutputStream(out.pfd.fileDescriptor), 1 shl 16)
+                                  val ow = OggOpusWriter(os, fmt, ranges.firstOrNull()?.get(0) ?: 0L)
+                                  val n = copy(ex, ranges) { b, size, _, _ -> ow.add(b.array().copyOf(size)) }
+                                  if (n == 0) throw IOException("Nothing written")
+                                  ow.finish()
+                                  os.flush()
                               }
                               else -> {
                                   val mux = MediaMuxer(out.pfd.fileDescriptor, mode)
@@ -626,6 +1012,8 @@ jobs:
               private fun copy(
                   ex: MediaExtractor,
                   ranges: List<LongArray>,
+                  fb: Int = 0,
+                  sr: Int = 0,
                   sink: (ByteBuffer, Int, Long, Int) -> Unit
               ): Int {
                   val buf = ByteBuffer.allocate(1 shl 20)
@@ -642,6 +1030,26 @@ jobs:
                       while (true) {
                           val t = ex.sampleTime
                           if (t < 0 || t >= e) break
+                          if (fb > 0) {
+                              // raw PCM: trim to the exact frame instead of whole chunks
+                              buf.clear()
+                              val pn = ex.readSampleData(buf, 0)
+                              if (pn < 0) break
+                              val frames = pn / fb
+                              val dUs = frames * 1_000_000L / sr
+                              if (t + dUs > s) {
+                                  val skip = if (t < s) ((s - t) * sr / 1_000_000L).toInt().coerceIn(0, frames) else 0
+                                  val keepEnd = if (t + dUs > e) ((e - t) * sr / 1_000_000L).toInt().coerceIn(0, frames) else frames
+                                  if (keepEnd > skip) {
+                                      val len = (keepEnd - skip) * fb
+                                      if (skip > 0) System.arraycopy(buf.array(), skip * fb, buf.array(), 0, len)
+                                      sink(buf, len, 0L, 0)
+                                      count++
+                                  }
+                              }
+                              if (!ex.advance()) break
+                              continue
+                          }
                           if (t < s) {
                               if (!ex.advance()) break
                               continue
@@ -1129,7 +1537,7 @@ jobs:
 
               private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
 
-              private fun open() = picker.launch(arrayOf("audio/*", "video/*", "application/ogg", "application/octet-stream"))
+              private fun open() = picker.launch(arrayOf("*/*"))
 
               private fun nameOf(u: Uri): String {
                   try {
@@ -1385,24 +1793,6 @@ jobs:
                           .statusBarsPadding()
                           .navigationBarsPadding()
                   ) {
-                      // Header
-                      Row(
-                          Modifier
-                              .fillMaxWidth()
-                              .background(PANEL)
-                              .padding(horizontal = 14.dp, vertical = 8.dp),
-                          verticalAlignment = Alignment.CenterVertically
-                      ) {
-                          Text(
-                              "GreyTrim", color = Color.White, fontSize = 18.sp,
-                              fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f)
-                          )
-                          Pill("Add audio", Modifier.width(88.dp), 14) { open() }
-                          Spacer(Modifier.width(10.dp))
-                          Pill("\u2212", Modifier.width(48.dp), 24) { wave.zoom(1f / 1.5f) }
-                          Spacer(Modifier.width(6.dp))
-                          Pill("+", Modifier.width(48.dp), 24) { wave.zoom(1.5f) }
-                      }
                       // Waveform fills the middle
                       AndroidView(
                           factory = { wave },
@@ -1416,6 +1806,18 @@ jobs:
                               color = Color(0xFFE0E0E0), fontSize = 14.sp, modifier = Modifier.weight(1f)
                           )
                           Text(if (saving) "Saving\u2026" else "Keep " + fmtMs(keep), color = DIM, fontSize = 14.sp)
+                      }
+                      // Tools row (add audio + zoom), same place as the bottom buttons
+                      Row(
+                          Modifier
+                              .fillMaxWidth()
+                              .background(PANEL)
+                              .padding(start = 8.dp, end = 8.dp, top = 8.dp),
+                          horizontalArrangement = Arrangement.spacedBy(6.dp)
+                      ) {
+                          Pill("Add audio", Modifier.weight(2f), 16) { open() }
+                          Pill("\u2212 Zoom", Modifier.weight(1f), 16) { wave.zoom(1f / 1.5f) }
+                          Pill("+ Zoom", Modifier.weight(1f), 16) { wave.zoom(1.5f) }
                       }
                       // Buttons row
                       Row(
@@ -1439,7 +1841,7 @@ jobs:
           @Composable
           private fun Pill(text: String, modifier: Modifier, size: Int, onClick: () -> Unit) {
               Box(
-                  modifier.height(44.dp).clip(RoundedCornerShape(10.dp)).background(BTN).clickable { onClick() },
+                  modifier.height(48.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xFF3A3A3A)).clickable { onClick() },
                   contentAlignment = Alignment.Center
               ) { Text(text, color = Color.White, fontSize = size.sp) }
           }
